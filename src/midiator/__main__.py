@@ -121,6 +121,12 @@ def _run(args: argparse.Namespace) -> int:
     # touching the Windows input layer.
     from midiator.engine import KeySender, Midiator, preview
     from midiator.latency import LatencyMeter, TimedSender
+    from midiator.realtime import (
+        THREAD_PRIORITY_HIGHEST,
+        boost_current_thread,
+        high_resolution_timer,
+        tune_python,
+    )
     from midiator.windows.keyboard import WindowsKeySender
     from midiator.windows.mouse import WindowsMouseSender
 
@@ -170,7 +176,11 @@ def _run(args: argparse.Namespace) -> int:
         if transition is not None:
             engine.handle(transition)
         if meter is not None:
-            meter.record_internal(meter.now() - started)
+            finished = meter.now()
+            meter.record_internal(finished - started)
+            arrival = supervisor.last_arrival
+            if arrival is not None:
+                meter.record_total(finished - arrival)
 
     def announce_waiting(error: MidiDeviceError) -> None:
         logger.info("%s", error)
@@ -201,8 +211,12 @@ def _run(args: argparse.Namespace) -> int:
     if meter is not None:
         meter.start()
 
+    # Both of these only shorten the worst case; neither changes what is sent.
+    tune_python()
+    boost_current_thread(THREAD_PRIORITY_HIGHEST)
     try:
-        supervisor.run(handle, on_disconnect=on_disconnect, on_waiting=announce_waiting)
+        with high_resolution_timer():
+            supervisor.run(handle, on_disconnect=on_disconnect, on_waiting=announce_waiting)
     except KeyboardInterrupt:
         logger.info("Interrupted.")
         supervisor.stop()

@@ -8,9 +8,12 @@ import re
 import threading
 import time
 from collections.abc import Callable, Iterator
+from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
 import mido
+
+from midiator.realtime import boost_current_thread
 
 logger = logging.getLogger(__name__)
 
@@ -175,6 +178,23 @@ def read_messages(port: MidiInput) -> Iterator[tuple[bool, mido.Message | None, 
     yield False, None, None
 
 
+@dataclass(frozen=True, slots=True)
+class _QueuedMessage:
+    """One message on its way from the reader thread to the input loop.
+
+    ``arrived`` is ``time.perf_counter`` at the moment the reader took the
+    message off the port. It is also the start of the latency meter's total,
+    which is why it travels with the message instead of being read from a clock
+    on the other side of the queue.
+    """
+
+    generation: int
+    connected: bool
+    message: mido.Message | None
+    error: BaseException | None
+    arrived: float
+
+
 class MidiSupervisor:
     """Keeps a MIDI input open across hot-plugging.
 
@@ -212,9 +232,12 @@ class MidiSupervisor:
         self._generation = 0
         self._last_error: BaseException | None = None
         self._current_port: MidiInput | None = None
-        self._queue: queue.Queue[tuple[int, bool, mido.Message | None, BaseException | None]] = queue.Queue(
-            maxsize=1024
-        )
+        #: When the most recent message was read off the port, on
+        #: ``time.perf_counter``. The latency meter turns it into a total; it is
+        #: read here rather than passed in so the handler keeps its
+        #: ``(message)`` signature.
+        self.last_arrival: float | None = None
+        self._queue: queue.Queue[_QueuedMessage] = queue.Queue(maxsize=1024)
 
     # -- lifecycle --------------------------------------------------------
 
@@ -285,11 +308,15 @@ class MidiSupervisor:
         generation = self._generation
 
         def read() -> None:
+            # Waking ahead of a busy game is the difference between a note that
+            # lands on time and one that lands a frame late.
+            boost_current_thread()
             for connected, message, error in read_messages(port):
+                arrived = time.perf_counter()
                 if generation != self._generation:
                     return  # a newer port has taken over; stop touching the queue
                 try:
-                    self._queue.put((generation, connected, message, error), timeout=1.0)
+                    self._queue.put(_QueuedMessage(generation, connected, message, error, arrived), timeout=1.0)
                 except queue.Full:  # pragma: no cover - consumer is far too slow
                     logger.warning("MIDI queue full; dropping a message")
 
@@ -362,7 +389,7 @@ class MidiSupervisor:
 
         while not self._stop.is_set():
             try:
-                item_generation, connected, message, error = self._queue.get(timeout=tick)
+                item = self._queue.get(timeout=tick)
             except queue.Empty:
                 silent_for += tick
                 if silent_for < self.watchdog_seconds:
@@ -391,15 +418,16 @@ class MidiSupervisor:
                 return
 
             silent_for = 0.0
-            if item_generation != generation:
+            if item.generation != generation:
                 continue
-            if connected and message is not None:
-                handle(message)
+            if item.connected and item.message is not None:
+                self.last_arrival = item.arrived
+                handle(item.message)
                 continue
 
-            self._last_error = error
-            if error is not None:
-                logger.warning("MIDI device %r was lost: %s", name, error)
+            self._last_error = item.error
+            if item.error is not None:
+                logger.warning("MIDI device %r was lost: %s", name, item.error)
             else:
                 logger.info("MIDI device %r stopped producing messages.", name)
             return

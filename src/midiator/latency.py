@@ -2,10 +2,12 @@
 
 The numbers here are only the delay that belongs to this program: from the
 moment the supervisor hands a MIDI message over, to the moment ``SendInput`` has
-returned. Everything else -- the USB adapter, the Windows MIDI stack, the game's
-frame pacing, the audio output -- happens outside these measurements, and that is
-what makes the table useful: when it reads 0.2 ms, the delay people feel is not
-being added here.
+returned. ``total`` widens that window backwards to the moment the reader thread
+took the message off the port, so the queue and the handoff to this thread are
+counted with it. Everything else -- the USB adapter, the Windows MIDI stack, the
+game's frame pacing, the audio output -- happens outside these measurements, and
+that is what makes the table useful: when it reads 0.2 ms, the delay people feel
+is not being added here.
 
 ``record_internal`` runs on the input thread and does nothing but append a
 float, so measuring never becomes the thing being measured. Rows are printed by
@@ -39,6 +41,27 @@ def _percentile(ordered: list[float], fraction: float) -> float:
 
 
 @dataclass(frozen=True, slots=True)
+class _Stats:
+    """The three numbers a row reports for one measurement, in milliseconds."""
+
+    p50_ms: float
+    tail_ms: float
+    max_ms: float
+
+
+def _summary(samples: list[float], tail: float) -> _Stats | None:
+    """Summarise ``samples``, or return ``None`` when there are none."""
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    return _Stats(
+        p50_ms=_percentile(ordered, 0.5) * 1000.0,
+        tail_ms=_percentile(ordered, tail) * 1000.0,
+        max_ms=ordered[-1] * 1000.0,
+    )
+
+
+@dataclass(frozen=True, slots=True)
 class LatencyRow:
     """One line of the live latency table, in milliseconds."""
 
@@ -49,11 +72,21 @@ class LatencyRow:
     internal_max_ms: float
     send_p50_ms: float | None = None
     send_max_ms: float | None = None
+    total_p50_ms: float | None = None
+    """Median of ``total``, or ``None`` when no message carried a start time."""
+    total_p95_ms: float | None = None
+    """Tail of ``total``, at the same fraction as :data:`TAIL`."""
+    total_max_ms: float | None = None
+    """The worst ``total`` in this row."""
 
     def format(self) -> str:
         """Render the row for a console."""
-        line = (
-            f"{self.events:3d} ev  "
+        line = f"{self.events:3d} ev  "
+        if self.total_p50_ms is not None and self.total_p95_ms is not None and self.total_max_ms is not None:
+            line += (
+                f"total p50 {self.total_p50_ms:6.2f}ms p95 {self.total_p95_ms:6.2f}ms max {self.total_max_ms:6.2f}ms  "
+            )
+        line += (
             f"internal p50 {self.internal_p50_ms:6.2f}ms "
             f"p95 {self.internal_p95_ms:6.2f}ms "
             f"max {self.internal_max_ms:6.2f}ms"
@@ -82,6 +115,7 @@ class LatencyMeter:
         self._clock = clock
         self._internal: deque[float] = deque(maxlen=SAMPLE_LIMIT)
         self._send: deque[float] = deque(maxlen=SAMPLE_LIMIT)
+        self._total: deque[float] = deque(maxlen=SAMPLE_LIMIT)
         self._stop = threading.Event()
         self._thread: threading.Thread | None = None
 
@@ -92,7 +126,8 @@ class LatencyMeter:
         """The line printed when the meter starts."""
         return (
             f"Latency meter: one row every {self.interval:g}s. "
-            "'internal' is MIDIator's own time per note, from MIDI message to key sent."
+            "'internal' is MIDIator's own time per note, from MIDI message to key sent; "
+            "'total' adds the wait for this thread to pick the message up."
         )
 
     def start(self) -> LatencyMeter:
@@ -139,6 +174,10 @@ class LatencyMeter:
         """Record how long one ``SendInput`` call took on its own."""
         self._send.append(seconds)
 
+    def record_total(self, seconds: float) -> None:
+        """Record the time from the message being read off the port to now."""
+        self._total.append(seconds)
+
     def take_row(self) -> LatencyRow | None:
         """Build a row from the samples collected since the last one.
 
@@ -147,17 +186,23 @@ class LatencyMeter:
         """
         internal = _drain(self._internal)
         send = _drain(self._send)
+        total = _drain(self._total)
         if not internal:
             return None
-        internal.sort()
-        send.sort()
+        internal_stats = _summary(internal, TAIL)
+        assert internal_stats is not None  # guarded by the check above
+        send_stats = _summary(send, TAIL)
+        total_stats = _summary(total, TAIL)
         return LatencyRow(
             events=len(internal),
-            internal_p50_ms=_percentile(internal, 0.5) * 1000.0,
-            internal_p95_ms=_percentile(internal, TAIL) * 1000.0,
-            internal_max_ms=internal[-1] * 1000.0,
-            send_p50_ms=_percentile(send, 0.5) * 1000.0 if send else None,
-            send_max_ms=send[-1] * 1000.0 if send else None,
+            internal_p50_ms=internal_stats.p50_ms,
+            internal_p95_ms=internal_stats.tail_ms,
+            internal_max_ms=internal_stats.max_ms,
+            send_p50_ms=send_stats.p50_ms if send_stats else None,
+            send_max_ms=send_stats.max_ms if send_stats else None,
+            total_p50_ms=total_stats.p50_ms if total_stats else None,
+            total_p95_ms=total_stats.tail_ms if total_stats else None,
+            total_max_ms=total_stats.max_ms if total_stats else None,
         )
 
 

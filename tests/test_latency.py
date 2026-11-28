@@ -57,6 +57,24 @@ class TestLatencyRow:
         row = LatencyRow(events=1, internal_p50_ms=0.2, internal_p95_ms=0.2, internal_max_ms=0.2)
         assert "SendInput" not in row.format()
 
+    def test_format_reports_the_total_when_supplied(self) -> None:
+        row = LatencyRow(
+            events=3,
+            internal_p50_ms=0.21,
+            internal_p95_ms=0.35,
+            internal_max_ms=0.42,
+            total_p50_ms=0.9,
+            total_p95_ms=2.5,
+            total_max_ms=3.1,
+        )
+        line = row.format()
+        assert "total p50   0.90ms" in line
+        assert "p95   2.50ms" in line
+
+    def test_format_omits_the_total_without_samples(self) -> None:
+        row = LatencyRow(events=1, internal_p50_ms=0.2, internal_p95_ms=0.2, internal_max_ms=0.2)
+        assert "total" not in row.format()
+
 
 class TestLatencyMeter:
     def test_reports_nearest_rank_percentiles(self) -> None:
@@ -94,6 +112,27 @@ class TestLatencyMeter:
         assert row is not None
         assert row.send_p50_ms == pytest.approx(0.7)
         assert row.send_max_ms == pytest.approx(0.7)
+
+    def test_total_samples_are_reported_separately(self) -> None:
+        meter = LatencyMeter(stream=io.StringIO())
+        meter.record_internal(0.002)
+        meter.record_total(0.010)
+
+        row = meter.take_row()
+
+        assert row is not None
+        assert row.total_p50_ms == pytest.approx(10.0)
+        assert row.total_p95_ms == pytest.approx(10.0)
+        assert row.total_max_ms == pytest.approx(10.0)
+
+    def test_a_row_without_total_samples_reports_none(self) -> None:
+        meter = LatencyMeter(stream=io.StringIO())
+        meter.record_internal(0.002)
+
+        row = meter.take_row()
+
+        assert row is not None
+        assert row.total_p50_ms is None
 
     def test_rows_are_printed_while_it_runs(self) -> None:
         stream = io.StringIO()

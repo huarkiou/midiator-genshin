@@ -206,6 +206,28 @@ class TestReadMessages:
         assert isinstance(events[-1][2], OSError)
 
 
+class TestArrivalStamp:
+    """The latency meter starts its total where the reader picked the message up."""
+
+    def test_records_when_the_message_was_read_off_the_port(self) -> None:
+        port = FakePort()
+        device = FakeDevice([port])
+        supervisor = make_supervisor(device)
+        recorder = Recorder()
+        thread = run_in_background(supervisor, recorder)
+
+        assert supervisor.wait_until_ready(timeout=5.0)
+        assert supervisor.last_arrival is None
+        before = time.perf_counter()
+        port.send(mido.Message("note_on", note=64, velocity=100))
+        assert wait_for(lambda: len(recorder.messages) == 1)
+
+        supervisor.stop()
+        thread.join(timeout=5.0)
+        assert supervisor.last_arrival is not None
+        assert before <= supervisor.last_arrival <= time.perf_counter()
+
+
 class TestInitialConnection:
     def test_delivers_messages_and_becomes_ready(self) -> None:
         port = FakePort()

@@ -289,16 +289,20 @@ translation path and prints the exact scan codes, but sends nothing.
 `--latency` prints one row per second while you play:
 
 ```
-Latency meter: one row every 1s. 'internal' is MIDIator's own time per note, from MIDI message to key sent.
- 38 ev  internal p50   0.04ms p95   0.07ms max   0.10ms  SendInput p50   0.01ms max   0.05ms
+Latency meter: one row every 1s. 'internal' is MIDIator's own time per note, from MIDI message to key sent; 'total' adds the wait for this thread to pick the message up.
+ 38 ev  total p50   0.31ms p95   1.10ms max   2.40ms  internal p50   0.04ms p95   0.07ms max   0.10ms  SendInput p50   0.01ms max   0.05ms
 ```
 
-`internal` covers everything MIDIator does between the MIDI message arriving and
-the key being sent, including the `SendInput` call; the last two columns are
-that call on its own. A `SendInput` column that is far larger than `internal`
-means something is intercepting input — a low-level keyboard hook, an overlay,
-or a game busy for a whole frame. See [Troubleshooting](#troubleshooting) for
-what to do with the numbers.
+`total` starts when the reader thread takes the message off the MIDI port — after
+the driver callback and mido's own queue — so it adds the handoff to the thread
+that sends keys to `internal`. That is the column that shows a scheduling
+problem: when `internal` is a fraction of a millisecond but `total`'s tail is
+several, the note is waiting for a thread rather than for work. `internal` covers
+the translation and the `SendInput` call; the last two columns are that call on
+its own. A `SendInput` column that is far larger than `internal` means something
+is intercepting input — a low-level keyboard hook, an overlay, or a game busy for
+a whole frame. See [Troubleshooting](#troubleshooting) for what to do with the
+numbers.
 
 ## Troubleshooting
 
@@ -378,8 +382,9 @@ Layout:
 | `src/midiator/engine.py` | Note-to-input dispatch, mouse vector, main loop. |
 | `src/midiator/latency.py` | The `--latency` table: per-note timing and its thread. |
 | `src/midiator/logsetup.py` | Background log writing, so a console can never delay input. |
+| `src/midiator/realtime.py` | Thread priority, timer resolution and GC tuning for the input path. |
 | `src/midiator/notes.py` | The 21-key layout, folding and accidental snapping. |
-| `src/midiator/midi.py` | Device discovery, hot-plug supervision, message normalisation. |
+| `src/midiator/midi.py` | Device discovery, hot-plug supervision, message normalisation, arrival stamps. |
 | `src/midiator/windows/keyboard.py` | Key tables and `SendInput` keyboard events. |
 | `src/midiator/windows/mouse.py` | Mouse flags and `SendInput` mouse events. |
 
